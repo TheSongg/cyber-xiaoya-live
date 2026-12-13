@@ -208,7 +208,7 @@ def _health_cfg() -> dict:
     native = str(tts_conf.get("provider") or "").strip().lower() in (
         "say", "macos", "edge", "edge-tts", "mlx", "mlx-audio")
     return {
-        "enabled": bool(c.get("enabled", True)) and not native,
+        "enabled": bool(c.get("enabled", True)) and not native and _avatar_backend() != "locavatar",
         "check_sec": int(c.get("check_sec", 60) or 60),
         "vram_mb_max": int(c.get("vram_mb_max", 15800) or 15800),
         "slow_ms": int(c.get("slow_ms", 4000) or 4000),
