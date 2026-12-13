@@ -1572,6 +1572,14 @@ async def refs_list():
 @app.get("/api/avatars")
 async def avatars_list():
     """账号资产清单 + 当前配置用的是哪个。"""
+    cur = appconf.load().get("avatar") or {}
+    if _avatar_backend() == "locavatar":
+        # LocAvatar 当前文字 Session API 不提供 Vidu 形象资产列表。
+        # 返回空列表保持舞台前端的数据结构兼容，但绝不访问 Vidu。
+        return {"items": [],
+                "current_avatar_id": str(cur.get("avatar_id") or ""),
+                "current_image_uri": cur.get("image_uri") or "",
+                "backend": "locavatar"}
     _configure_vu()
     try:
         out, page = [], 0
@@ -1584,15 +1592,17 @@ async def avatars_list():
             page += 1
     except RuntimeError as e:
         raise err(502, f"拉取资产失败: {str(e)[:200]}") from e
-    cur = appconf.load().get("avatar") or {}
     return {"items": out,
             "current_avatar_id": str(cur.get("avatar_id") or ""),
-            "current_image_uri": cur.get("image_uri") or ""}
+            "current_image_uri": cur.get("image_uri") or "",
+            "backend": "vidu"}
 
 
 @app.post("/api/avatars/upload")
 async def avatars_upload(file: UploadFile):
     """传图 → 三步上传拿 ssupload 短链 → 平台注册成形象资产。"""
+    if _avatar_backend() == "locavatar":
+        raise err(501, "LocAvatar 文字 Session API 暂不支持通过赛博小雅上传/管理 Vidu 形象资产")
     data = await file.read()
     if not data:
         raise err(400, "空文件")
@@ -1621,6 +1631,8 @@ class AvatarUseBody(BaseModel):
 @app.post("/api/avatars/use")
 async def avatars_use(body: AvatarUseBody):
     """启用某个资产(avatar_id)或临时图(image_uri); 两者互斥, 引擎 image_uri 优先所以必须清另一个。"""
+    if _avatar_backend() == "locavatar":
+        raise err(501, "LocAvatar 的数字人形象由 LocAvatar 服务配置，此接口仅适用于 Vidu")
     if not body.avatar_id and not body.image_uri:
         raise err(400, "avatar_id / image_uri 至少一项")
     patch: dict = {"avatar": {}}
@@ -1638,6 +1650,8 @@ class AvatarDeleteBody(BaseModel):
 
 @app.post("/api/avatars/delete")
 async def avatars_delete(body: AvatarDeleteBody):
+    if _avatar_backend() == "locavatar":
+        raise err(501, "LocAvatar 文字 Session API 暂不支持删除 Vidu 形象资产")
     _configure_vu()
     try:
         await vu.delete_avatar(body.avatar_id.strip())
