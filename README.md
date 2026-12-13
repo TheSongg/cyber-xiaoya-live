@@ -41,7 +41,7 @@
 {
   "avatar_backend": "locavatar",
   "locavatar": {
-    "base_url": "http://127.0.0.1:8765",
+    "base_url": "http://127.0.0.1:8894",
     "language": "zh",
     "timeout_seconds": 20
   }
