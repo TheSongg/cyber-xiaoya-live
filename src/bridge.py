@@ -487,13 +487,14 @@ async def live_start(body: StartBody | None = None):
 @app.websocket("/api/live/stream")
 async def live_stream(websocket: WebSocket):
     global _locavatar
-    if _avatar_backend() != "locavatar" or _locavatar is None or not _locavatar.session_id:
+    client = _locavatar
+    if _avatar_backend() != "locavatar" or client is None or not client.session_id:
         await websocket.close(code=4404)
         return
     await websocket.accept()
     engine.tr_add("sys", "LocAvatar 视频流已连接")
     try:
-        await _locavatar.proxy(websocket, on_event=_locavatar_event)
+        await client.proxy(websocket, on_event=_locavatar_event)
     except WebSocketDisconnect:
         pass
     except Exception as e:
@@ -501,8 +502,8 @@ async def live_stream(websocket: WebSocket):
         engine.tr_add("sys", engine.error)
     finally:
         _stop_locavatar_danmaku()
-        if _locavatar is not None:
-            await _locavatar.close()
+        await client.close()
+        if _locavatar is client:
             _locavatar = None
         engine.phase = "idle"
         engine._chat_busy = False
