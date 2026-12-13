@@ -501,15 +501,17 @@ async def live_stream(websocket: WebSocket):
         engine.error = f"LocAvatar 视频流异常: {e}"
         engine.tr_add("sys", engine.error)
     finally:
-        _stop_locavatar_danmaku()
-        await client.close()
-        if _locavatar is client:
+        is_current = _locavatar is client
+        if is_current:
+            _stop_locavatar_danmaku()
             _locavatar = None
-        engine.phase = "idle"
-        engine._chat_busy = False
-        engine.speaking_text = ""
-        engine.ended = {"reason": "stream_closed"}
-        engine.tr_add("sys", "LocAvatar 视频流已关闭")
+        await client.close()
+        if is_current:
+            engine.phase = "idle"
+            engine._chat_busy = False
+            engine.speaking_text = ""
+            engine.ended = {"reason": "stream_closed"}
+            engine.tr_add("sys", "LocAvatar 视频流已关闭")
 
 
 @app.get("/api/live/status")
