@@ -42,7 +42,14 @@ def _http() -> httpx.AsyncClient:
 
 
 def _headers() -> dict:
-    return {"Authorization": f"Token {CONF['api_key']}", "Content-Type": "application/json"}
+    key = str(CONF.get("api_key") or "").strip()
+    if not key:
+        raise RuntimeError("Vidu api_key 未配置")
+    try:
+        key.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise RuntimeError("Vidu api_key 含有非 ASCII 字符；请在 config.json 中填写真实的 vda_ 开头密钥，不要保留中文占位说明") from exc
+    return {"Authorization": f"Token {key}", "Content-Type": "application/json"}
 
 
 def _url(path: str) -> str:

@@ -1072,12 +1072,20 @@ async function start(){
   $("maskCap").textContent = "正在创建会话…";
   try{
     const res = await api("/api/live/start", {method:"POST", body:JSON.stringify({})});
-    state.liveId = res.live_id;
-    state.rtc = res.rtc;
     state.startedAt = Date.now();
     $("btnStop").style.display = "";
-    $("maskCap").textContent = "已建会话 " + maskId(res.live_id) + " · RTC=" + res.rtc.provider + "（" + (res.rtc.source==="managed"?"托管":"自备") + "）";
-    await joinRtc(res.rtc);
+    if (res.backend === "locavatar"){
+      state.liveId = res.session_id;
+      state.locavatar = true;
+      $("maskCap").textContent = "LocAvatar Session 已创建 · 正在连接音视频流…";
+      await joinLocAvatar();
+    }else{
+      state.liveId = res.live_id;
+      state.rtc = res.rtc;
+      state.locavatar = false;
+      $("maskCap").textContent = "已建会话 " + maskId(res.live_id) + " · RTC=" + res.rtc.provider + "（" + (res.rtc.source==="managed"?"托管":"自备") + "）";
+      await joinRtc(res.rtc);
+    }
   }catch(e){
     $("maskCap").textContent = "连线失败：" + (e.message || e);
     $("btnGo").disabled = false;
@@ -1098,7 +1106,96 @@ function loadScript(src, timeoutMs){
   });
 }
 
-async function joinRtc(rtc){
+async function joinLocAvatar(){
+  const video = $("video");
+  const mime = 'video/mp4; codecs="avc1.42E01F, mp4a.40.2"';
+  if (!window.MediaSource || !MediaSource.isTypeSupported(mime))
+    throw new Error("当前浏览器不支持 LocAvatar 的 H.264/AAC Fragmented MP4 播放");
+  const ms = new MediaSource();
+  state.mediaSource = ms;
+  state.fragmentQueue = [];
+  video.srcObject = null;
+  video.src = URL.createObjectURL(ms);
+  video.style.display = "";
+  ms.addEventListener("sourceopen", ()=>{
+    try{
+      const sb = ms.addSourceBuffer(mime);
+      sb.mode = "segments";
+      state.sourceBuffer = sb;
+      sb.addEventListener("updateend", ()=>{
+        if (state.fragmentQueue.length && !sb.updating){
+          const next = state.fragmentQueue.shift();
+          try{ sb.appendBuffer(next); }catch(e){ state.fragmentQueue.unshift(next); console.warn("[mse] append failed", e); }
+        }
+        try{
+          if (sb.buffered.length && sb.buffered.end(0) - sb.buffered.start(0) > 60){
+            const cut = sb.buffered.end(0) - 30;
+            if (cut > sb.buffered.start(0) && !sb.updating) sb.remove(sb.buffered.start(0), cut);
+          }
+        }catch(e){}
+      });
+      while(state.fragmentQueue.length && !sb.updating) sb.appendBuffer(state.fragmentQueue.shift());
+    }catch(e){ toast("初始化视频解码失败: "+e.message,true); }
+  }, {once:true});
+  const wsUrl = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/api/live/stream";
+  const ws = new WebSocket(wsUrl);
+  ws.binaryType = "arraybuffer";
+  state.streamSocket = ws;
+  ws.onopen = ()=>{
+    state.joined = true;
+    $("mask").style.display = "none";
+    showAvatarStill(false);
+    startTimers();
+    video.play().catch(()=>{ $("soundHint").style.display = "flex"; });
+    trAdd("sys","LocAvatar 音视频流已连接");
+  };
+  ws.onmessage = ev=>{
+    if (typeof ev.data === "string"){
+      let event = {};
+      try{ event = JSON.parse(ev.data); }catch(e){ return; }
+      const stage = event.stage || "";
+      if (stage === "endpoint") capPush("user", event.transcript || "");
+      else if (stage === "reply_text") capPush("dh", event.reply || "");
+      else if (stage === "error" || stage === "llm_fallback") trAdd("sys",event.message || stage);
+      return;
+    }
+    const bytes = new Uint8Array(ev.data);
+    const sb = state.sourceBuffer;
+    if (!sb || sb.updating){ state.fragmentQueue.push(bytes); return; }
+    try{ sb.appendBuffer(bytes); }
+    catch(e){ state.fragmentQueue.push(bytes); console.warn("[mse] append queued",e); }
+  };
+  ws.onerror = ()=>toast("LocAvatar 视频流连接异常",true);
+  ws.onclose = ()=>{
+    leaveLocAvatar();
+    $("btnGo").disabled = false;
+    $("btnStop").style.display = "none";
+    trAdd("sys","LocAvatar 视频流已断开");
+  };
+  await new Promise((resolve,reject)=>{
+    const timer = setTimeout(()=>reject(new Error("等待 LocAvatar 视频流连接超时")),20000);
+    ws.addEventListener("open",()=>{clearTimeout(timer);resolve();},{once:true});
+    ws.addEventListener("error",()=>{clearTimeout(timer);reject(new Error("WebSocket 连接失败"));},{once:true});
+  });
+}
+
+function leaveLocAvatar(){
+  const ws = state.streamSocket;
+  state.streamSocket = null;
+  if (ws && ws.readyState < 2) ws.close();
+  state.sourceBuffer = null;
+  state.mediaSource = null;
+  state.fragmentQueue = [];
+  const video = $("video");
+  const objectUrl = video.src && video.src.startsWith("blob:") ? video.src : "";
+  try{ video.pause(); video.removeAttribute("src"); video.load(); }catch(e){}
+  if (objectUrl) URL.revokeObjectURL(objectUrl);
+  state.joined = false;
+  state.locavatar = false;
+  state.liveId = null;
+}
+
+function joinRtc(rtc){
   if (rtc.provider === "trtc") return joinTrtc(rtc);
   if (rtc.provider === "agora"){ toast("v1 暂未接 Agora SDK，请在设置里改用 artc/trtc", true); return; }
   return joinArtc(rtc);
@@ -1657,7 +1754,7 @@ async function poll(){
     renderStats(st);
     const pill = $("phasePill");
     pill.className = "pill " + (st.active ? "live" : (st.error ? "err" : ""));
-    pill.textContent = st.active ? (st.mode === "managed" ? "直播中 · 托管RTC" : "直播中 · 自备RTC")
+    pill.textContent = st.active ? (st.mode === "locavatar" ? "直播中 · LocAvatar" : (st.mode === "managed" ? "直播中 · 托管RTC" : "直播中 · 自备RTC"))
                      : (st.phase === "creating" ? "会话创建中…" : (st.error ? "错误" : "未连线"));
     if (st.record && st.record.enabled && st.active) pill.textContent += " · ⏺";   // 本场在录
     $("speakPill").style.display = st.speaking ? "" : "none";
@@ -2610,13 +2707,14 @@ $("btnVoiceX").addEventListener("click", ()=>$("vpanel").classList.remove("open"
 $("btnVoiceRefresh").addEventListener("click", loadVoices);
 
 $("btnItt").addEventListener("click", async ()=>{
-  try{ await api("/api/interrupt", {method:"POST"}); toast("已打断"); }
+  try{ if(state.locavatar) throw new Error("当前文字驱动接口暂不支持中途打断"); await api("/api/interrupt", {method:"POST"}); toast("已打断"); }
   catch(e){ toast("打断失败: " + (e.message||e), true); }
 });
 
 $("btnStop").addEventListener("click", async ()=>{
   $("btnStop").disabled = true;
-  try{ await api("/api/live/stop", {method:"POST"}); }
+  const wasLocAvatar = state.locavatar;
+  try{ await api("/api/live/stop", {method:"POST"}); if(wasLocAvatar) leaveLocAvatar(); else leaveRtc(); }
   catch(e){ toast("挂断失败: " + (e.message||e), true); }
   finally{ $("btnStop").disabled = false; }
 });

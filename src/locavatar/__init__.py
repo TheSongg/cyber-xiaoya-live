@@ -1,0 +1,1 @@
+"""LocAvatar backend integration."""

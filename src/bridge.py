@@ -33,7 +33,7 @@ import time
 
 _FILE_RE = re.compile(r"^[^\\/]+$")          # 点播文件名: 只允许纯文件名(防目录穿越)
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel
 
@@ -46,6 +46,7 @@ from .tts import audio
 from .tts import build as build_tts
 from .tts import provider_name as tts_provider
 from .vidu import client as vu
+from .locavatar.client import LocAvatarClient, LocAvatarError
 
 # 日志落盘(必须在 engine 实例化之前): 事故现场(完整堆栈/断线原因)不再只留在那个
 # 最小化的控制台窗口里 → logs/bridge.log, 用 tools/watch-bridge-log.ps1 跟屏看。
@@ -54,10 +55,71 @@ LOG_PATH = logging_setup.attach()
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 STAGE = ROOT / "stage"
 
-app = FastAPI(title="vidu-dh-s2-component")
+app = FastAPI(title="cyber-xiaoya-live")
 app.include_router(_koubo.router)   # 口播工作台(切分/分段合成/连播)
 engine = Engine()
 _koubo.init(engine)
+_locavatar: LocAvatarClient | None = None
+_locavatar_danmaku_queue: asyncio.Queue | None = None
+_locavatar_danmaku_task: asyncio.Task | None = None
+
+
+def _avatar_backend() -> str:
+    return str(appconf.load().get("avatar_backend") or "locavatar").strip().lower()
+
+
+def _locavatar_event(event: dict) -> None:
+    stage = str(event.get("stage") or "")
+    if stage == "reply_text":
+        engine._chat_busy = True
+        engine.speaking_text = str(event.get("reply") or "")
+        engine.tr_add("dh", engine.speaking_text)
+    elif stage == "endpoint":
+        engine._chat_busy = True
+        engine.tr_add("user", str(event.get("transcript") or ""))
+    elif stage == "idle":
+        engine._chat_busy = False
+        engine.speaking_text = ""
+    elif stage == "error":
+        engine._chat_busy = False
+        engine.error = str(event.get("message") or "LocAvatar 渲染错误")
+        engine.tr_add("sys", engine.error)
+    elif stage == "llm_fallback":
+        engine.tr_add("sys", str(event.get("message") or "LLM 降级"))
+
+
+async def _locavatar_danmaku_worker(client: LocAvatarClient) -> None:
+    """Serialize incoming danmaku; LocAvatar accepts a new turn only after playback is idle."""
+    global _locavatar_danmaku_queue
+    queue = _locavatar_danmaku_queue
+    if queue is None:
+        return
+    while client is _locavatar and engine.phase == "live":
+        prompt = await queue.get()
+        try:
+            deadline = asyncio.get_running_loop().time() + 90
+            while client is _locavatar and engine.phase == "live":
+                try:
+                    await client.send_text(prompt)
+                    engine._chat_busy = True
+                    break
+                except LocAvatarError as exc:
+                    if "HTTP 409" not in str(exc) or asyncio.get_running_loop().time() >= deadline:
+                        engine.tr_add("sys", f"弹幕未能送达 LocAvatar: {exc}")
+                        break
+                    await asyncio.sleep(0.8)
+            while engine._chat_busy and client is _locavatar and engine.phase == "live":
+                await asyncio.sleep(0.25)
+        finally:
+            queue.task_done()
+
+
+def _stop_locavatar_danmaku() -> None:
+    global _locavatar_danmaku_queue, _locavatar_danmaku_task
+    task, _locavatar_danmaku_task = _locavatar_danmaku_task, None
+    _locavatar_danmaku_queue = None
+    if task and not task.done():
+        task.cancel()
 # 动作**真正发出**时的回调(2026-10-16): 手动直发登记改由 engine 回调触发, 而不是
 # 在 /api/cmd 里"受理即登记" —— 唱歌窗口内连点会被节流合并, 特效高亮/日志必须反映
 # 真正发给 Vidu 的那一条(否则画面亮 10 次、她只做 3 个)。
@@ -66,6 +128,8 @@ engine.on_action_fire = dm_router.note_manual
 # ── 弹幕→指令 自动触发路由(Stage B): T0本地匹配 / T2编译器 / 确认条 / Top10 ──
 async def _fetch_action_names() -> list[str]:
     """dm_router 的动态词表来源: 连线所带动作库(默认自建库)的全部动作名。"""
+    if _avatar_backend() == "locavatar":
+        return []
     _configure_vu()
     libs = await vu.list_action_libraries()
     items = libs.get("items") or []
@@ -91,7 +155,7 @@ async def _credits_loop() -> None:
         try:
             c = (appconf.load().get("stats") or {})
             interval = max(30, int(c.get("credits_poll_s") or 60))
-            if engine.phase != "live":
+            if engine.phase != "live" or _avatar_backend() == "locavatar":
                 await asyncio.sleep(5)
                 continue
             # 开播第一次: 尽快取基线(2s), 之后按 interval
@@ -144,7 +208,7 @@ def _health_cfg() -> dict:
     native = str(tts_conf.get("provider") or "").strip().lower() in (
         "say", "macos", "edge", "edge-tts", "mlx", "mlx-audio")
     return {
-        "enabled": bool(c.get("enabled", True)) and not native,
+        "enabled": bool(c.get("enabled", True)) and not native and _avatar_backend() != "locavatar",
         "check_sec": int(c.get("check_sec", 60) or 60),
         "vram_mb_max": int(c.get("vram_mb_max", 15800) or 15800),
         "slow_ms": int(c.get("slow_ms", 4000) or 4000),
@@ -380,7 +444,39 @@ class StartBody(BaseModel):
 
 @app.post("/api/live/start")
 async def live_start(body: StartBody | None = None):
-    _credits_state.update({"start": None, "spent": 0, "remain": None})   # 新一场: 积分基线重置
+    global _locavatar
+    if _avatar_backend() == "locavatar":
+        if engine.phase == "live" and _locavatar is not None:
+            await _locavatar.close()
+        _stop_locavatar_danmaku()
+        conf = appconf.load().get("locavatar") or {}
+        _locavatar = LocAvatarClient(conf)
+        engine.phase = "creating"
+        engine.error = ""
+        engine.ended = None
+        engine.speaking = False
+        engine.speaking_text = ""
+        try:
+            result = await _locavatar.create()
+            engine.live_id = str(result["session_id"])
+            engine.mode = "locavatar"
+            engine.model = "locavatar"
+            engine.started_at = time.time()
+            engine.last_activity = engine.started_at
+            engine.phase = "live"
+            global _locavatar_danmaku_queue, _locavatar_danmaku_task
+            _locavatar_danmaku_queue = asyncio.Queue(maxsize=100)
+            _locavatar_danmaku_task = asyncio.create_task(_locavatar_danmaku_worker(_locavatar))
+            engine.tr_add("sys", f"LocAvatar Session 已创建: {engine.live_id}")
+            return {"backend": "locavatar", "session_id": engine.live_id,
+                    "stream_url": "/api/live/stream"}
+        except Exception as e:
+            engine.phase = "idle"
+            engine.error = str(e)
+            engine.tr_add("sys", f"LocAvatar 启动失败: {e}")
+            _locavatar = None
+            raise err(502, str(e)) from e
+    _credits_state.update({"start": None, "spent": 0, "remain": None})
     try:
         return await engine.start((body.model_dump(exclude_none=True) if body else {}))
     except RuntimeError as e:
@@ -388,9 +484,42 @@ async def live_start(body: StartBody | None = None):
         raise err(502, str(e)) from e
 
 
+@app.websocket("/api/live/stream")
+async def live_stream(websocket: WebSocket):
+    global _locavatar
+    client = _locavatar
+    if _avatar_backend() != "locavatar" or client is None or not client.session_id:
+        await websocket.close(code=4404)
+        return
+    await websocket.accept()
+    engine.tr_add("sys", "LocAvatar 视频流已连接")
+    try:
+        await client.proxy(websocket, on_event=_locavatar_event)
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        engine.error = f"LocAvatar 视频流异常: {e}"
+        engine.tr_add("sys", engine.error)
+    finally:
+        is_current = _locavatar is client
+        if is_current:
+            _stop_locavatar_danmaku()
+            _locavatar = None
+        await client.close()
+        if is_current:
+            engine.phase = "idle"
+            engine._chat_busy = False
+            engine.speaking_text = ""
+            engine.ended = {"reason": "stream_closed"}
+            engine.tr_add("sys", "LocAvatar 视频流已关闭")
+
+
 @app.get("/api/live/status")
 async def live_status(since: int = -1):
     st = engine.status(since)
+    if _avatar_backend() == "locavatar":
+        st["speaking"] = bool(engine._chat_busy)
+        st["mode"] = "locavatar"
     # 指令流水(2026-10-14): 舞台页画面中间偏右的"动作指令"特效用 —— 从弹幕里精简出的
     # 指令滚动展示, 最近真正执行的那条高亮放大 + 小礼花。只读, 不影响任何主链路。
     try:
@@ -407,6 +536,18 @@ async def live_status(since: int = -1):
 
 @app.post("/api/live/stop")
 async def live_stop():
+    global _locavatar
+    if _avatar_backend() == "locavatar":
+        _stop_locavatar_danmaku()
+        if _locavatar is not None:
+            await _locavatar.close()
+            _locavatar = None
+        engine.phase = "idle"
+        engine._chat_busy = False
+        engine.speaking_text = ""
+        engine.ended = {"reason": "user_end"}
+        engine.tr_add("sys", "LocAvatar Session 已关闭")
+        return {"ok": True, "ended": engine.ended}
     return await engine.stop("user_end")
 
 
@@ -419,6 +560,9 @@ class RecordBody(BaseModel):
 @app.get("/api/record")
 async def record_get():
     """开关状态 + 当前场次的录播进度。开关取 config(下次连线生效), 进度取引擎实时状态。"""
+    if _avatar_backend() == "locavatar":
+        return {"enabled": False, "record_dir": "", "state": {"state": "unsupported",
+                "error": "LocAvatar 文字 Session 当前未接入录播 API"}}
     conf = appconf.load().get("rtc") or {}
     return {"enabled": bool(conf.get("managed_recording")),
             "record_dir": conf.get("record_dir") or "",
@@ -428,6 +572,8 @@ async def record_get():
 @app.post("/api/record")
 async def record_set(body: RecordBody):
     """开/关服务端录播。⚠ 建会话时才生效 —— 直播中切换要下一场才起作用。"""
+    if _avatar_backend() == "locavatar":
+        raise err(501, "LocAvatar 后端暂不支持 Vidu 服务端录播")
     appconf.patch({"rtc": {"managed_recording": bool(body.enabled)}})
     conf = appconf.load().get("rtc") or {}
     return {"ok": True, "enabled": bool(conf.get("managed_recording")),
@@ -441,12 +587,16 @@ class RecordFetchBody(BaseModel):
 @app.post("/api/record/fetch")
 async def record_fetch(body: RecordFetchBody | None = None):
     """手动再拉一次录播(自动等待超时/漏掉时用)。不传 live_id 就用最近一场。"""
+    if _avatar_backend() == "locavatar":
+        raise err(501, "LocAvatar 后端暂不支持 Vidu 录播下载")
     lid = (body.live_id if body else "") or ""
     return await engine.fetch_recording(lid)
 
 
 @app.post("/api/interrupt")
 async def interrupt():
+    if _avatar_backend() == "locavatar":
+        raise err(409, "当前 LocAvatar 文字 Session 不提供中途打断接口")
     return await engine.interrupt()
 
 
@@ -459,12 +609,16 @@ async def cmd_clear():
 @app.post("/api/cmd/stop")
 async def cmd_stop():
     """停止动作：清空队列 + type7 打断当前播报。"""
+    if _avatar_backend() == "locavatar":
+        raise err(501, "LocAvatar 文字 Session 当前不支持动作打断")
     return await engine.act_interrupt()
 
 
 @app.post("/api/act/interrupt")
 async def act_interrupt():
     """⏹ 中断当前动作：清空待执行队列 + 停掉正在念的话（已在 Vidu 播的动作撤不回）。"""
+    if _avatar_backend() == "locavatar":
+        raise err(501, "LocAvatar 文字 Session 当前不支持动作打断")
     try:
         return await engine.act_interrupt()
     except Exception as e:                          # noqa: BLE001
@@ -479,6 +633,16 @@ class ChatBody(BaseModel):
 
 @app.post("/api/chat")
 async def chat(body: ChatBody):
+    if _avatar_backend() == "locavatar":
+        if engine.phase != "live" or _locavatar is None:
+            raise err(409, "没有进行中的 LocAvatar Session")
+        try:
+            result = await _locavatar.send_text(body.content)
+            engine.last_activity = time.time()
+            engine._chat_busy = True
+            return {"ok": True, **result}
+        except (RuntimeError, LocAvatarError) as e:
+            raise err(409, str(e)) from e
     try:
         return await engine.chat(body.content)
     except RuntimeError as e:
@@ -492,6 +656,8 @@ class CmdBody(BaseModel):
 
 @app.post("/api/cmd")
 async def vidu_cmd(body: CmdBody):
+    if _avatar_backend() == "locavatar":
+        raise err(501, "LocAvatar 当前文字驱动 API 不支持 Vidu type9 动作指令")
     """快捷指令直通 Vidu(type9): 不经 LLM/TTS/队列, 她默默做动作。
     ⭐ 手动路径不受任何时间闸限制(用户 2026-10-13 拍板)。
     ⭐ 2026-10-16: 唱歌窗口内由 engine 侧做"最小间隔 + 最新优先合并"(防 Vidu 队列积压
@@ -558,6 +724,14 @@ class SayBody(BaseModel):
 
 @app.post("/api/say")
 async def say(body: SayBody):
+    if _avatar_backend() == "locavatar":
+        if engine.phase != "live" or _locavatar is None:
+            raise err(409, "没有进行中的 LocAvatar Session")
+        try:
+            result = await _locavatar.send_text("请直接、自然地回应这句话，并尽量简短：" + body.text.strip())
+            return {"ok": True, **result}
+        except LocAvatarError as e:
+            raise err(409, str(e)) from e
     try:
         return await engine.say_text(body.text)
     except RuntimeError as e:
@@ -571,6 +745,8 @@ class SayFileBody(BaseModel):
 
 @app.post("/api/say/file")
 async def say_file(body: SayFileBody):
+    if _avatar_backend() == "locavatar":
+        raise err(501, "LocAvatar 文字驱动模式暂不支持直接播放本地点播音频")
     try:
         return await engine.say_file(body.file_name, body.script)
     except RuntimeError as e:
@@ -755,6 +931,25 @@ async def danmaku(body: DanmakuBody):
     永远返回 200, 结果在字段里(采集器可无脑转发):
     ok/queued/reason=idle|empty|filtered|latest|vip。"""
     content = body.content or body.text
+    if _avatar_backend() == "locavatar":
+        if not _locavatar or engine.phase != "live":
+            return {"ok": False, "queued": False, "reason": "idle"}
+        if (body.kind or "").strip().lower() in ("gift", "gifts"):
+            prompt = (f"直播间观众 {body.nick or '观众'} 送出了 {body.gift_num or 1} 个"
+                      f"{body.gift_item or '礼物'}。请自然、简短地感谢对方。")
+        else:
+            if not content.strip():
+                return {"ok": False, "queued": False, "reason": "empty"}
+            prompt = (f"直播间观众 {body.nick or '观众'} 发来弹幕：{content.strip()}。"
+                      "请像直播互动一样自然、简短地回应。")
+        queue = _locavatar_danmaku_queue
+        if queue is None:
+            return {"ok": False, "queued": False, "reason": "not_ready"}
+        try:
+            queue.put_nowait(prompt)
+            return {"ok": True, "queued": True, "reason": "queued", "pending": queue.qsize()}
+        except asyncio.QueueFull:
+            return {"ok": False, "queued": False, "reason": "queue_full"}
     # 2026-10-19 礼物合并感谢: 采集器送礼时带 kind=gift → 进窗口, 不走走弹幕播报那条路
     if (body.kind or "").strip().lower() in ("gift", "gifts"):
         return await engine.enqueue_gift({"nick": body.nick, "say_nick": body.say_nick,
@@ -1377,6 +1572,14 @@ async def refs_list():
 @app.get("/api/avatars")
 async def avatars_list():
     """账号资产清单 + 当前配置用的是哪个。"""
+    cur = appconf.load().get("avatar") or {}
+    if _avatar_backend() == "locavatar":
+        # LocAvatar 当前文字 Session API 不提供 Vidu 形象资产列表。
+        # 返回空列表保持舞台前端的数据结构兼容，但绝不访问 Vidu。
+        return {"items": [],
+                "current_avatar_id": str(cur.get("avatar_id") or ""),
+                "current_image_uri": cur.get("image_uri") or "",
+                "backend": "locavatar"}
     _configure_vu()
     try:
         out, page = [], 0
@@ -1389,15 +1592,17 @@ async def avatars_list():
             page += 1
     except RuntimeError as e:
         raise err(502, f"拉取资产失败: {str(e)[:200]}") from e
-    cur = appconf.load().get("avatar") or {}
     return {"items": out,
             "current_avatar_id": str(cur.get("avatar_id") or ""),
-            "current_image_uri": cur.get("image_uri") or ""}
+            "current_image_uri": cur.get("image_uri") or "",
+            "backend": "vidu"}
 
 
 @app.post("/api/avatars/upload")
 async def avatars_upload(file: UploadFile):
     """传图 → 三步上传拿 ssupload 短链 → 平台注册成形象资产。"""
+    if _avatar_backend() == "locavatar":
+        raise err(501, "LocAvatar 文字 Session API 暂不支持通过赛博小雅上传/管理 Vidu 形象资产")
     data = await file.read()
     if not data:
         raise err(400, "空文件")
@@ -1426,6 +1631,8 @@ class AvatarUseBody(BaseModel):
 @app.post("/api/avatars/use")
 async def avatars_use(body: AvatarUseBody):
     """启用某个资产(avatar_id)或临时图(image_uri); 两者互斥, 引擎 image_uri 优先所以必须清另一个。"""
+    if _avatar_backend() == "locavatar":
+        raise err(501, "LocAvatar 的数字人形象由 LocAvatar 服务配置，此接口仅适用于 Vidu")
     if not body.avatar_id and not body.image_uri:
         raise err(400, "avatar_id / image_uri 至少一项")
     patch: dict = {"avatar": {}}
@@ -1443,6 +1650,8 @@ class AvatarDeleteBody(BaseModel):
 
 @app.post("/api/avatars/delete")
 async def avatars_delete(body: AvatarDeleteBody):
+    if _avatar_backend() == "locavatar":
+        raise err(501, "LocAvatar 文字 Session API 暂不支持删除 Vidu 形象资产")
     _configure_vu()
     try:
         await vu.delete_avatar(body.avatar_id.strip())

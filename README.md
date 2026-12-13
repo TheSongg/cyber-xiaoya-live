@@ -1,5 +1,6 @@
-# 赛博小雅直播版 · 组件版数字人（Vidu s2）
+# 赛博小雅直播版 · 组件版数字人（LocAvatar / Vidu）
 
+> 默认使用 LocAvatar 本地渲染后端；旧 Vidu + 本机 LLM/TTS 链路保留为可切换的回退模式。
 > 🍎 **Mac / Apple Silicon** 用户请看 [macOS 启动指南](README-MAC.md)。
 > macOS 适配由社区贡献者 [@innocent123](https://github.com/innocent123) 提交，在 M4 Pro / 24G 上实测。感谢贡献！见 [PR #4](https://github.com/cyber-xiaoya/cyber-xiaoya-live/pull/4) 和 [PR #7](https://github.com/cyber-xiaoya/cyber-xiaoya-live/pull/7)。
 
@@ -18,6 +19,52 @@
 
 > 🍎 **macOS（Apple Silicon）用户**：看 [README-MAC.md](README-MAC.md)。本机没有 NVIDIA 显卡也能跑 ——
 > 语音走 `say` / `edge-tts` / MLX 本地 OmniVoice（支持克隆），数字人仍由 Vidu 云端渲染。
+
+---
+
+## LocAvatar 本地渲染后端（新增）
+
+当前分支支持通过配置在 **LocAvatar** 与旧 **Vidu** 后端之间切换。默认使用 LocAvatar：LLM、TTS、数字人渲染都由 LocAvatar 服务负责；本仓库保留舞台页、FastAPI 桥、弹幕入口和会话日志。
+
+### 运行架构
+
+```
+舞台页 ──文字──▶ 赛博小雅桥 ──HTTP──▶ LocAvatar Session
+   ▲                                  │
+   └──── WebSocket / Fragmented MP4 ◀─┘
+```
+
+### 配置
+
+在 `config.json` 中设置：
+
+```json
+{
+  "avatar_backend": "locavatar",
+  "locavatar": {
+    "base_url": "http://127.0.0.1:8894",
+    "language": "zh",
+    "timeout_seconds": 20,
+    "verify_ssl": true
+  }
+}
+```
+
+如果 LocAvatar 使用自签名 HTTPS 证书（例如直接通过 IP 地址访问），严格校验会报
+`CERTIFICATE_VERIFY_FAILED`。优先在服务端配置由受信任 CA 签发、且包含访问域名/IP 的证书；
+仅在可信内网或临时联调时，才将 `verify_ssl` 设为 `false`。该选项同时影响 HTTP 和 WSS，
+关闭后不会验证服务端证书，存在中间人攻击风险。
+
+先独立启动 LocAvatar 服务，并确认其 `/api/avatar-live/status` 返回 ready，再启动本项目桥。若 LocAvatar 部署在另一台机器，将 `base_url` 改为桥服务器可访问的地址。舞台页通过 WebSocket 接收 Fragmented MP4，并使用浏览器 Media Source Extensions 播放；建议使用较新的 Chromium 浏览器。
+
+### 后端切换
+
+- `avatar_backend: "locavatar"`：使用 LocAvatar 的文字 Session API，LLM/TTS/视频渲染均交给 LocAvatar。
+- `avatar_backend: "vidu"`：保留原 Vidu + 本机 LLM/TTS + RTC 链路，作为回滚选项。
+
+### 当前功能边界
+
+LocAvatar 文字 Session API 与 Vidu 的音频/动作接口并不等价。当前迁移保留舞台页布局、文字聊天、状态显示和弹幕入口；弹幕会排队后作为文字交给 LocAvatar。以下 Vidu 专属能力暂不支持：type9 快捷动作/动作库、直接播放本地点播音频、歌曲 PCM 喂流、Vidu 录播/积分/形象资产管理，以及当前 API 尚未提供的中途打断。相关面板仍可能显示，但对应操作会提示不支持或不可用；不会伪装成已兼容。
 
 ---
 
