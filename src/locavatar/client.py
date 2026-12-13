@@ -20,7 +20,7 @@ class LocAvatarError(RuntimeError):
 
 class LocAvatarClient:
     def __init__(self, config: dict[str, Any]):
-        self.base_url = str(config.get("base_url") or "http://127.0.0.1:8765").rstrip("/")
+        self.base_url = str(config.get("base_url") or "http://127.0.0.1:8894").rstrip("/")
         self.language = str(config.get("language") or "zh")
         self.timeout = float(config.get("timeout_seconds") or 20)
         self.session_id = ""
