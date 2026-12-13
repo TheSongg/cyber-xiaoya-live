@@ -44,10 +44,16 @@
   "locavatar": {
     "base_url": "http://127.0.0.1:8894",
     "language": "zh",
-    "timeout_seconds": 20
+    "timeout_seconds": 20,
+    "verify_ssl": true
   }
 }
 ```
+
+如果 LocAvatar 使用自签名 HTTPS 证书（例如直接通过 IP 地址访问），严格校验会报
+`CERTIFICATE_VERIFY_FAILED`。优先在服务端配置由受信任 CA 签发、且包含访问域名/IP 的证书；
+仅在可信内网或临时联调时，才将 `verify_ssl` 设为 `false`。该选项同时影响 HTTP 和 WSS，
+关闭后不会验证服务端证书，存在中间人攻击风险。
 
 先独立启动 LocAvatar 服务，并确认其 `/api/avatar-live/status` 返回 ready，再启动本项目桥。若 LocAvatar 部署在另一台机器，将 `base_url` 改为桥服务器可访问的地址。舞台页通过 WebSocket 接收 Fragmented MP4，并使用浏览器 Media Source Extensions 播放；建议使用较新的 Chromium 浏览器。
 
