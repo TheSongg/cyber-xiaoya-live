@@ -1,5 +1,6 @@
-# 赛博小雅直播版 · 组件版数字人（Vidu s2）
+# 赛博小雅直播版 · 组件版数字人（LocAvatar / Vidu）
 
+> 默认使用 LocAvatar 本地渲染后端；旧 Vidu + 本机 LLM/TTS 链路保留为可切换的回退模式。
 > 🍎 **Mac / Apple Silicon** 用户请看 [macOS 启动指南](README-MAC.md)。
 > macOS 适配由社区贡献者 [@innocent123](https://github.com/innocent123) 提交，在 M4 Pro / 24G 上实测。感谢贡献！见 [PR #4](https://github.com/cyber-xiaoya/cyber-xiaoya-live/pull/4) 和 [PR #7](https://github.com/cyber-xiaoya/cyber-xiaoya-live/pull/7)。
 
