@@ -69,16 +69,16 @@ def _avatar_backend() -> str:
 def _locavatar_event(event: dict) -> None:
     stage = str(event.get("stage") or "")
     if stage == "reply_text":
-        engine.speaking = True
+        engine._chat_busy = True
         engine.speaking_text = str(event.get("reply") or "")
         engine.tr_add("dh", engine.speaking_text)
     elif stage == "endpoint":
         engine.tr_add("user", str(event.get("transcript") or ""))
     elif stage == "idle":
-        engine.speaking = False
+        engine._chat_busy = False
         engine.speaking_text = ""
     elif stage == "error":
-        engine.speaking = False
+        engine._chat_busy = False
         engine.error = str(event.get("message") or "LocAvatar 渲染错误")
         engine.tr_add("sys", engine.error)
     elif stage == "llm_fallback":
@@ -463,7 +463,7 @@ async def live_stream(websocket: WebSocket):
             await _locavatar.close()
             _locavatar = None
         engine.phase = "idle"
-        engine.speaking = False
+        engine._chat_busy = False
         engine.speaking_text = ""
         engine.ended = {"reason": "stream_closed"}
         engine.tr_add("sys", "LocAvatar 视频流已关闭")
@@ -472,6 +472,9 @@ async def live_stream(websocket: WebSocket):
 @app.get("/api/live/status")
 async def live_status(since: int = -1):
     st = engine.status(since)
+    if _avatar_backend() == "locavatar":
+        st["speaking"] = bool(engine._chat_busy)
+        st["mode"] = "locavatar"
     # 指令流水(2026-10-14): 舞台页画面中间偏右的"动作指令"特效用 —— 从弹幕里精简出的
     # 指令滚动展示, 最近真正执行的那条高亮放大 + 小礼花。只读, 不影响任何主链路。
     try:
@@ -494,7 +497,7 @@ async def live_stop():
             await _locavatar.close()
             _locavatar = None
         engine.phase = "idle"
-        engine.speaking = False
+        engine._chat_busy = False
         engine.speaking_text = ""
         engine.ended = {"reason": "user_end"}
         engine.tr_add("sys", "LocAvatar Session 已关闭")
