@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ssl
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -23,6 +24,8 @@ class LocAvatarClient:
         self.base_url = str(config.get("base_url") or "http://127.0.0.1:8894").rstrip("/")
         self.language = str(config.get("language") or "zh")
         self.timeout = float(config.get("timeout_seconds") or 20)
+        # 默认严格校验证书；仅在明确配置 verify_ssl=false 时跳过自签名证书校验。
+        self.verify_ssl = bool(config.get("verify_ssl", True))
         self.session_id = ""
         self.stream_path = ""
         self.upstream = None
@@ -35,7 +38,9 @@ class LocAvatarClient:
 
     async def _request(self, method: str, path: str, **kwargs):
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
+            async with httpx.AsyncClient(
+                timeout=self.timeout, verify=self.verify_ssl
+            ) as client:
                 response = await client.request(method, self._url(path), **kwargs)
             if response.status_code >= 400:
                 try:
@@ -73,9 +78,15 @@ class LocAvatarClient:
         path = self.stream_path or f"/api/avatar-live/session/{self.session_id}/stream"
         url = urlunsplit((scheme, parsed.netloc, path, "", ""))
         try:
+            ws_options = {}
+            if scheme == "wss":
+                ws_options["ssl"] = (
+                    ssl.create_default_context()
+                    if self.verify_ssl else ssl._create_unverified_context()
+                )
             self.upstream = await websockets.connect(
                 url, open_timeout=self.timeout, ping_interval=15, ping_timeout=15,
-                max_size=8 * 1024 * 1024,
+                max_size=8 * 1024 * 1024, **ws_options,
             )
             return self.upstream
         except Exception as exc:
