@@ -146,5 +146,9 @@ class LocAvatarClient:
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                await upstream.close()
+            except Exception:
+                pass
             if self.upstream is upstream:
                 self.upstream = None
