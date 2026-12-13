@@ -55,7 +55,7 @@ LOG_PATH = logging_setup.attach()
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 STAGE = ROOT / "stage"
 
-app = FastAPI(title="vidu-dh-s2-component")
+app = FastAPI(title="cyber-xiaoya-live")
 app.include_router(_koubo.router)   # 口播工作台(切分/分段合成/连播)
 engine = Engine()
 _koubo.init(engine)
