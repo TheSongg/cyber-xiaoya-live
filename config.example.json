@@ -4,7 +4,8 @@
   "locavatar": {
     "base_url": "http://127.0.0.1:8894",
     "language": "zh",
-    "timeout_seconds": 20
+    "timeout_seconds": 20,
+    "verify_ssl": true
   },
   "vidu": {
     "api_key": "vda_<在这里填你的Vidu密钥>",
