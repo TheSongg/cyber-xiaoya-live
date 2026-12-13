@@ -560,6 +560,9 @@ class RecordBody(BaseModel):
 @app.get("/api/record")
 async def record_get():
     """开关状态 + 当前场次的录播进度。开关取 config(下次连线生效), 进度取引擎实时状态。"""
+    if _avatar_backend() == "locavatar":
+        return {"enabled": False, "record_dir": "", "state": {"state": "unsupported",
+                "error": "LocAvatar 文字 Session 当前未接入录播 API"}}
     conf = appconf.load().get("rtc") or {}
     return {"enabled": bool(conf.get("managed_recording")),
             "record_dir": conf.get("record_dir") or "",
@@ -569,6 +572,8 @@ async def record_get():
 @app.post("/api/record")
 async def record_set(body: RecordBody):
     """开/关服务端录播。⚠ 建会话时才生效 —— 直播中切换要下一场才起作用。"""
+    if _avatar_backend() == "locavatar":
+        raise err(501, "LocAvatar 后端暂不支持 Vidu 服务端录播")
     appconf.patch({"rtc": {"managed_recording": bool(body.enabled)}})
     conf = appconf.load().get("rtc") or {}
     return {"ok": True, "enabled": bool(conf.get("managed_recording")),
@@ -582,6 +587,8 @@ class RecordFetchBody(BaseModel):
 @app.post("/api/record/fetch")
 async def record_fetch(body: RecordFetchBody | None = None):
     """手动再拉一次录播(自动等待超时/漏掉时用)。不传 live_id 就用最近一场。"""
+    if _avatar_backend() == "locavatar":
+        raise err(501, "LocAvatar 后端暂不支持 Vidu 录播下载")
     lid = (body.live_id if body else "") or ""
     return await engine.fetch_recording(lid)
 
@@ -602,12 +609,16 @@ async def cmd_clear():
 @app.post("/api/cmd/stop")
 async def cmd_stop():
     """停止动作：清空队列 + type7 打断当前播报。"""
+    if _avatar_backend() == "locavatar":
+        raise err(501, "LocAvatar 文字 Session 当前不支持动作打断")
     return await engine.act_interrupt()
 
 
 @app.post("/api/act/interrupt")
 async def act_interrupt():
     """⏹ 中断当前动作：清空待执行队列 + 停掉正在念的话（已在 Vidu 播的动作撤不回）。"""
+    if _avatar_backend() == "locavatar":
+        raise err(501, "LocAvatar 文字 Session 当前不支持动作打断")
     try:
         return await engine.act_interrupt()
     except Exception as e:                          # noqa: BLE001
