@@ -33,7 +33,7 @@ import time
 
 _FILE_RE = re.compile(r"^[^\\/]+$")          # 点播文件名: 只允许纯文件名(防目录穿越)
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel
 
@@ -46,6 +46,7 @@ from .tts import audio
 from .tts import build as build_tts
 from .tts import provider_name as tts_provider
 from .vidu import client as vu
+from .locavatar.client import LocAvatarClient, LocAvatarError
 
 # 日志落盘(必须在 engine 实例化之前): 事故现场(完整堆栈/断线原因)不再只留在那个
 # 最小化的控制台窗口里 → logs/bridge.log, 用 tools/watch-bridge-log.ps1 跟屏看。
@@ -58,6 +59,30 @@ app = FastAPI(title="vidu-dh-s2-component")
 app.include_router(_koubo.router)   # 口播工作台(切分/分段合成/连播)
 engine = Engine()
 _koubo.init(engine)
+_locavatar: LocAvatarClient | None = None
+
+
+def _avatar_backend() -> str:
+    return str(appconf.load().get("avatar_backend") or "locavatar").strip().lower()
+
+
+def _locavatar_event(event: dict) -> None:
+    stage = str(event.get("stage") or "")
+    if stage == "reply_text":
+        engine.speaking = True
+        engine.speaking_text = str(event.get("reply") or "")
+        engine.tr_add("dh", engine.speaking_text)
+    elif stage == "endpoint":
+        engine.tr_add("user", str(event.get("transcript") or ""))
+    elif stage == "idle":
+        engine.speaking = False
+        engine.speaking_text = ""
+    elif stage == "error":
+        engine.speaking = False
+        engine.error = str(event.get("message") or "LocAvatar 渲染错误")
+        engine.tr_add("sys", engine.error)
+    elif stage == "llm_fallback":
+        engine.tr_add("sys", str(event.get("message") or "LLM 降级"))
 # 动作**真正发出**时的回调(2026-10-16): 手动直发登记改由 engine 回调触发, 而不是
 # 在 /api/cmd 里"受理即登记" —— 唱歌窗口内连点会被节流合并, 特效高亮/日志必须反映
 # 真正发给 Vidu 的那一条(否则画面亮 10 次、她只做 3 个)。
@@ -380,12 +405,66 @@ class StartBody(BaseModel):
 
 @app.post("/api/live/start")
 async def live_start(body: StartBody | None = None):
-    _credits_state.update({"start": None, "spent": 0, "remain": None})   # 新一场: 积分基线重置
+    global _locavatar
+    if _avatar_backend() == "locavatar":
+        if engine.phase == "live" and _locavatar is not None:
+            await _locavatar.close()
+        conf = appconf.load().get("locavatar") or {}
+        _locavatar = LocAvatarClient(conf)
+        engine.phase = "creating"
+        engine.error = ""
+        engine.ended = None
+        engine.speaking = False
+        engine.speaking_text = ""
+        try:
+            result = await _locavatar.create()
+            engine.live_id = str(result["session_id"])
+            engine.mode = "locavatar"
+            engine.model = "locavatar"
+            engine.started_at = time.time()
+            engine.last_activity = engine.started_at
+            engine.phase = "live"
+            engine.tr_add("sys", f"LocAvatar Session 已创建: {engine.live_id}")
+            return {"backend": "locavatar", "session_id": engine.live_id,
+                    "stream_url": "/api/live/stream"}
+        except Exception as e:
+            engine.phase = "idle"
+            engine.error = str(e)
+            engine.tr_add("sys", f"LocAvatar 启动失败: {e}")
+            _locavatar = None
+            raise err(502, str(e)) from e
+    _credits_state.update({"start": None, "spent": 0, "remain": None})
     try:
         return await engine.start((body.model_dump(exclude_none=True) if body else {}))
     except RuntimeError as e:
         engine.tr_add("sys", f"启动失败: {e}")
         raise err(502, str(e)) from e
+
+
+@app.websocket("/api/live/stream")
+async def live_stream(websocket: WebSocket):
+    global _locavatar
+    if _avatar_backend() != "locavatar" or _locavatar is None or not _locavatar.session_id:
+        await websocket.close(code=4404)
+        return
+    await websocket.accept()
+    engine.tr_add("sys", "LocAvatar 视频流已连接")
+    try:
+        await _locavatar.proxy(websocket, on_event=_locavatar_event)
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        engine.error = f"LocAvatar 视频流异常: {e}"
+        engine.tr_add("sys", engine.error)
+    finally:
+        if _locavatar is not None:
+            await _locavatar.close()
+            _locavatar = None
+        engine.phase = "idle"
+        engine.speaking = False
+        engine.speaking_text = ""
+        engine.ended = {"reason": "stream_closed"}
+        engine.tr_add("sys", "LocAvatar 视频流已关闭")
 
 
 @app.get("/api/live/status")
@@ -407,6 +486,17 @@ async def live_status(since: int = -1):
 
 @app.post("/api/live/stop")
 async def live_stop():
+    global _locavatar
+    if _avatar_backend() == "locavatar":
+        if _locavatar is not None:
+            await _locavatar.close()
+            _locavatar = None
+        engine.phase = "idle"
+        engine.speaking = False
+        engine.speaking_text = ""
+        engine.ended = {"reason": "user_end"}
+        engine.tr_add("sys", "LocAvatar Session 已关闭")
+        return {"ok": True, "ended": engine.ended}
     return await engine.stop("user_end")
 
 
@@ -447,6 +537,8 @@ async def record_fetch(body: RecordFetchBody | None = None):
 
 @app.post("/api/interrupt")
 async def interrupt():
+    if _avatar_backend() == "locavatar":
+        raise err(409, "当前 LocAvatar 文字 Session 不提供中途打断接口")
     return await engine.interrupt()
 
 
@@ -479,6 +571,16 @@ class ChatBody(BaseModel):
 
 @app.post("/api/chat")
 async def chat(body: ChatBody):
+    if _avatar_backend() == "locavatar":
+        if engine.phase != "live" or _locavatar is None:
+            raise err(409, "没有进行中的 LocAvatar Session")
+        try:
+            result = await _locavatar.send_text(body.content)
+            engine.last_activity = time.time()
+            engine.tr_add("user", body.content.strip())
+            return {"ok": True, **result}
+        except (RuntimeError, LocAvatarError) as e:
+            raise err(409, str(e)) from e
     try:
         return await engine.chat(body.content)
     except RuntimeError as e:
@@ -558,6 +660,14 @@ class SayBody(BaseModel):
 
 @app.post("/api/say")
 async def say(body: SayBody):
+    if _avatar_backend() == "locavatar":
+        if engine.phase != "live" or _locavatar is None:
+            raise err(409, "没有进行中的 LocAvatar Session")
+        try:
+            result = await _locavatar.send_text("请直接、自然地回应这句话，并尽量简短：" + body.text.strip())
+            return {"ok": True, **result}
+        except LocAvatarError as e:
+            raise err(409, str(e)) from e
     try:
         return await engine.say_text(body.text)
     except RuntimeError as e:
