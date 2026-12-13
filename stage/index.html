@@ -1106,7 +1106,7 @@ function loadScript(src, timeoutMs){
   });
 }
 
-async async function joinLocAvatar(){
+async function joinLocAvatar(){
   const video = $("video");
   const mime = 'video/mp4; codecs="avc1.42E01F, mp4a.40.2"';
   if (!window.MediaSource || !MediaSource.isTypeSupported(mime))
