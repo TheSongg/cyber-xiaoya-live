@@ -91,6 +91,8 @@ engine.on_action_fire = dm_router.note_manual
 # ── 弹幕→指令 自动触发路由(Stage B): T0本地匹配 / T2编译器 / 确认条 / Top10 ──
 async def _fetch_action_names() -> list[str]:
     """dm_router 的动态词表来源: 连线所带动作库(默认自建库)的全部动作名。"""
+    if _avatar_backend() == "locavatar":
+        return []
     _configure_vu()
     libs = await vu.list_action_libraries()
     items = libs.get("items") or []
@@ -116,7 +118,7 @@ async def _credits_loop() -> None:
         try:
             c = (appconf.load().get("stats") or {})
             interval = max(30, int(c.get("credits_poll_s") or 60))
-            if engine.phase != "live":
+            if engine.phase != "live" or _avatar_backend() == "locavatar":
                 await asyncio.sleep(5)
                 continue
             # 开播第一次: 尽快取基线(2s), 之后按 interval
@@ -577,7 +579,7 @@ async def chat(body: ChatBody):
         try:
             result = await _locavatar.send_text(body.content)
             engine.last_activity = time.time()
-            engine.tr_add("user", body.content.strip())
+            engine._chat_busy = True
             return {"ok": True, **result}
         except (RuntimeError, LocAvatarError) as e:
             raise err(409, str(e)) from e
@@ -594,6 +596,8 @@ class CmdBody(BaseModel):
 
 @app.post("/api/cmd")
 async def vidu_cmd(body: CmdBody):
+    if _avatar_backend() == "locavatar":
+        raise err(501, "LocAvatar 当前文字驱动 API 不支持 Vidu type9 动作指令")
     """快捷指令直通 Vidu(type9): 不经 LLM/TTS/队列, 她默默做动作。
     ⭐ 手动路径不受任何时间闸限制(用户 2026-10-13 拍板)。
     ⭐ 2026-10-16: 唱歌窗口内由 engine 侧做"最小间隔 + 最新优先合并"(防 Vidu 队列积压
@@ -681,6 +685,8 @@ class SayFileBody(BaseModel):
 
 @app.post("/api/say/file")
 async def say_file(body: SayFileBody):
+    if _avatar_backend() == "locavatar":
+        raise err(501, "LocAvatar 文字驱动模式暂不支持直接播放本地点播音频")
     try:
         return await engine.say_file(body.file_name, body.script)
     except RuntimeError as e:
@@ -865,6 +871,23 @@ async def danmaku(body: DanmakuBody):
     永远返回 200, 结果在字段里(采集器可无脑转发):
     ok/queued/reason=idle|empty|filtered|latest|vip。"""
     content = body.content or body.text
+    if _avatar_backend() == "locavatar":
+        if not _locavatar or engine.phase != "live":
+            return {"ok": False, "queued": False, "reason": "idle"}
+        if (body.kind or "").strip().lower() in ("gift", "gifts"):
+            prompt = (f"直播间观众 {body.nick or '观众'} 送出了 {body.gift_num or 1} 个"
+                      f"{body.gift_item or '礼物'}。请自然、简短地感谢对方。")
+        else:
+            if not content.strip():
+                return {"ok": False, "queued": False, "reason": "empty"}
+            prompt = (f"直播间观众 {body.nick or '观众'} 发来弹幕：{content.strip()}。"
+                      "请像直播互动一样自然、简短地回应。")
+        try:
+            result = await _locavatar.send_text(prompt)
+            engine._chat_busy = True
+            return {"ok": True, "queued": False, "reason": "accepted", **result}
+        except LocAvatarError as exc:
+            return {"ok": False, "queued": False, "reason": str(exc)[:160]}
     # 2026-10-19 礼物合并感谢: 采集器送礼时带 kind=gift → 进窗口, 不走走弹幕播报那条路
     if (body.kind or "").strip().lower() in ("gift", "gifts"):
         return await engine.enqueue_gift({"nick": body.nick, "say_nick": body.say_nick,
