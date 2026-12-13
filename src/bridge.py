@@ -60,6 +60,8 @@ app.include_router(_koubo.router)   # 口播工作台(切分/分段合成/连播
 engine = Engine()
 _koubo.init(engine)
 _locavatar: LocAvatarClient | None = None
+_locavatar_danmaku_queue: asyncio.Queue | None = None
+_locavatar_danmaku_task: asyncio.Task | None = None
 
 
 def _avatar_backend() -> str:
@@ -73,6 +75,7 @@ def _locavatar_event(event: dict) -> None:
         engine.speaking_text = str(event.get("reply") or "")
         engine.tr_add("dh", engine.speaking_text)
     elif stage == "endpoint":
+        engine._chat_busy = True
         engine.tr_add("user", str(event.get("transcript") or ""))
     elif stage == "idle":
         engine._chat_busy = False
@@ -83,6 +86,40 @@ def _locavatar_event(event: dict) -> None:
         engine.tr_add("sys", engine.error)
     elif stage == "llm_fallback":
         engine.tr_add("sys", str(event.get("message") or "LLM 降级"))
+
+
+async def _locavatar_danmaku_worker(client: LocAvatarClient) -> None:
+    """Serialize incoming danmaku; LocAvatar accepts a new turn only after playback is idle."""
+    global _locavatar_danmaku_queue
+    queue = _locavatar_danmaku_queue
+    if queue is None:
+        return
+    while client is _locavatar and engine.phase == "live":
+        prompt = await queue.get()
+        try:
+            deadline = asyncio.get_running_loop().time() + 90
+            while client is _locavatar and engine.phase == "live":
+                try:
+                    await client.send_text(prompt)
+                    engine._chat_busy = True
+                    break
+                except LocAvatarError as exc:
+                    if "HTTP 409" not in str(exc) or asyncio.get_running_loop().time() >= deadline:
+                        engine.tr_add("sys", f"弹幕未能送达 LocAvatar: {exc}")
+                        break
+                    await asyncio.sleep(0.8)
+            while engine._chat_busy and client is _locavatar and engine.phase == "live":
+                await asyncio.sleep(0.25)
+        finally:
+            queue.task_done()
+
+
+def _stop_locavatar_danmaku() -> None:
+    global _locavatar_danmaku_queue, _locavatar_danmaku_task
+    task, _locavatar_danmaku_task = _locavatar_danmaku_task, None
+    _locavatar_danmaku_queue = None
+    if task and not task.done():
+        task.cancel()
 # 动作**真正发出**时的回调(2026-10-16): 手动直发登记改由 engine 回调触发, 而不是
 # 在 /api/cmd 里"受理即登记" —— 唱歌窗口内连点会被节流合并, 特效高亮/日志必须反映
 # 真正发给 Vidu 的那一条(否则画面亮 10 次、她只做 3 个)。
@@ -411,6 +448,7 @@ async def live_start(body: StartBody | None = None):
     if _avatar_backend() == "locavatar":
         if engine.phase == "live" and _locavatar is not None:
             await _locavatar.close()
+        _stop_locavatar_danmaku()
         conf = appconf.load().get("locavatar") or {}
         _locavatar = LocAvatarClient(conf)
         engine.phase = "creating"
@@ -426,6 +464,9 @@ async def live_start(body: StartBody | None = None):
             engine.started_at = time.time()
             engine.last_activity = engine.started_at
             engine.phase = "live"
+            global _locavatar_danmaku_queue, _locavatar_danmaku_task
+            _locavatar_danmaku_queue = asyncio.Queue(maxsize=100)
+            _locavatar_danmaku_task = asyncio.create_task(_locavatar_danmaku_worker(_locavatar))
             engine.tr_add("sys", f"LocAvatar Session 已创建: {engine.live_id}")
             return {"backend": "locavatar", "session_id": engine.live_id,
                     "stream_url": "/api/live/stream"}
@@ -459,6 +500,7 @@ async def live_stream(websocket: WebSocket):
         engine.error = f"LocAvatar 视频流异常: {e}"
         engine.tr_add("sys", engine.error)
     finally:
+        _stop_locavatar_danmaku()
         if _locavatar is not None:
             await _locavatar.close()
             _locavatar = None
@@ -493,6 +535,7 @@ async def live_status(since: int = -1):
 async def live_stop():
     global _locavatar
     if _avatar_backend() == "locavatar":
+        _stop_locavatar_danmaku()
         if _locavatar is not None:
             await _locavatar.close()
             _locavatar = None
@@ -885,12 +928,14 @@ async def danmaku(body: DanmakuBody):
                 return {"ok": False, "queued": False, "reason": "empty"}
             prompt = (f"直播间观众 {body.nick or '观众'} 发来弹幕：{content.strip()}。"
                       "请像直播互动一样自然、简短地回应。")
+        queue = _locavatar_danmaku_queue
+        if queue is None:
+            return {"ok": False, "queued": False, "reason": "not_ready"}
         try:
-            result = await _locavatar.send_text(prompt)
-            engine._chat_busy = True
-            return {"ok": True, "queued": False, "reason": "accepted", **result}
-        except LocAvatarError as exc:
-            return {"ok": False, "queued": False, "reason": str(exc)[:160]}
+            queue.put_nowait(prompt)
+            return {"ok": True, "queued": True, "reason": "queued", "pending": queue.qsize()}
+        except asyncio.QueueFull:
+            return {"ok": False, "queued": False, "reason": "queue_full"}
     # 2026-10-19 礼物合并感谢: 采集器送礼时带 kind=gift → 进窗口, 不走走弹幕播报那条路
     if (body.kind or "").strip().lower() in ("gift", "gifts"):
         return await engine.enqueue_gift({"nick": body.nick, "say_nick": body.say_nick,
