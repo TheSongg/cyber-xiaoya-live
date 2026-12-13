@@ -1125,7 +1125,7 @@ async function joinLocAvatar(){
       sb.addEventListener("updateend", ()=>{
         if (state.fragmentQueue.length && !sb.updating){
           const next = state.fragmentQueue.shift();
-          try{ sb.appendBuffer(next); }catch(e){ console.warn("[mse] append failed", e); }
+          try{ sb.appendBuffer(next); }catch(e){ state.fragmentQueue.unshift(next); console.warn("[mse] append failed", e); }
         }
         try{
           if (sb.buffered.length && sb.buffered.end(0) - sb.buffered.start(0) > 60){
@@ -1167,9 +1167,7 @@ async function joinLocAvatar(){
   };
   ws.onerror = ()=>toast("LocAvatar 视频流连接异常",true);
   ws.onclose = ()=>{
-    state.joined = false;
-    state.liveId = null;
-    state.locavatar = false;
+    leaveLocAvatar();
     $("btnGo").disabled = false;
     $("btnStop").style.display = "none";
     trAdd("sys","LocAvatar 视频流已断开");
@@ -1189,8 +1187,9 @@ function leaveLocAvatar(){
   state.mediaSource = null;
   state.fragmentQueue = [];
   const video = $("video");
+  const objectUrl = video.src && video.src.startsWith("blob:") ? video.src : "";
   try{ video.pause(); video.removeAttribute("src"); video.load(); }catch(e){}
-  if (video.src && video.src.startsWith("blob:")) URL.revokeObjectURL(video.src);
+  if (objectUrl) URL.revokeObjectURL(objectUrl);
   state.joined = false;
   state.locavatar = false;
   state.liveId = null;
@@ -2714,7 +2713,8 @@ $("btnItt").addEventListener("click", async ()=>{
 
 $("btnStop").addEventListener("click", async ()=>{
   $("btnStop").disabled = true;
-  try{ await api("/api/live/stop", {method:"POST"}); if(state.locavatar) leaveLocAvatar(); else leaveRtc(); }
+  const wasLocAvatar = state.locavatar;
+  try{ await api("/api/live/stop", {method:"POST"}); if(wasLocAvatar) leaveLocAvatar(); else leaveRtc(); }
   catch(e){ toast("挂断失败: " + (e.message||e), true); }
   finally{ $("btnStop").disabled = false; }
 });
